@@ -1692,7 +1692,11 @@ impl AppState {
 
 #[cfg(test)]
 pub(super) fn wheel_routing(input_state: crate::pane::InputState) -> WheelRouting {
-    if input_state.mouse_protocol_mode.reporting_enabled() {
+    // Only forward the wheel to a mouse-reporting app on the alternate screen.
+    // On the primary screen the wheel scrolls the host scrollback even when the
+    // app enabled mouse reporting, matching xterm-derived terminals (Ghostty,
+    // kitty, iTerm2). Keep this in sync with `GhosttyPaneTerminal::wheel_routing`.
+    if input_state.mouse_protocol_mode.reporting_enabled() && input_state.alternate_screen {
         WheelRouting::MouseReport
     } else if input_state.alternate_screen && input_state.mouse_alternate_scroll {
         WheelRouting::AlternateScroll
@@ -3292,6 +3296,25 @@ mod tests {
             mouse_protocol_mode: crate::input::MouseProtocolMode::None,
             mouse_protocol_encoding: crate::input::MouseProtocolEncoding::Default,
             mouse_alternate_scroll: true,
+            modify_other_keys: false,
+        };
+
+        assert_eq!(wheel_routing(input_state), WheelRouting::HostScroll);
+    }
+
+    #[test]
+    fn wheel_routing_scrolls_host_scrollback_for_primary_screen_mouse_app() {
+        // A primary-screen app (e.g. an agent REPL) that enables mouse
+        // reporting for clicks must not capture the wheel: the user can still
+        // scroll the host scrollback.
+        let input_state = crate::pane::InputState {
+            alternate_screen: false,
+            application_cursor: false,
+            bracketed_paste: false,
+            focus_reporting: false,
+            mouse_protocol_mode: crate::input::MouseProtocolMode::PressRelease,
+            mouse_protocol_encoding: crate::input::MouseProtocolEncoding::Sgr,
+            mouse_alternate_scroll: false,
             modify_other_keys: false,
         };
 

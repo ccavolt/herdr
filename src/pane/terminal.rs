@@ -975,7 +975,14 @@ impl GhosttyPaneTerminal {
             || core.terminal.mode_get(MODE_MOUSE_BUTTON_MOTION).ok()?
             || core.terminal.mode_get(MODE_MOUSE_PRESS_RELEASE).ok()?
             || core.terminal.mode_get(MODE_MOUSE_X10).ok()?;
-        Some(if mouse_reporting {
+        // Only forward the wheel to a mouse-reporting application when it is on
+        // the alternate screen. On the primary screen the wheel scrolls the
+        // host scrollback even if the app enabled mouse reporting, matching
+        // xterm-derived terminals (Ghostty, kitty, iTerm2): apps that want
+        // clicks/drags (e.g. an agent REPL) enable mouse reporting on the
+        // primary screen but do not implement wheel scrollback, so capturing
+        // the wheel for them only steals the user's ability to scroll back.
+        Some(if mouse_reporting && alternate_screen {
             crate::pane::WheelRouting::MouseReport
         } else if alternate_screen && mouse_alternate_scroll {
             crate::pane::WheelRouting::AlternateScroll
@@ -2753,6 +2760,49 @@ mod tests {
     }
 
     #[test]
+    fn wheel_routing_scrolls_host_scrollback_for_primary_screen_mouse_app() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(80, 24, 1000).unwrap();
+        // Primary screen, app enables mouse reporting (e.g. an agent REPL that
+        // wants clicks but does not implement wheel scrollback).
+        terminal.write(b"\x1b[?1000h\x1b[?1006h");
+        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+
+        assert_eq!(
+            pane.wheel_routing(),
+            Some(crate::pane::WheelRouting::HostScroll)
+        );
+    }
+
+    #[test]
+    fn wheel_routing_forwards_to_mouse_app_on_alternate_screen() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(80, 24, 1000).unwrap();
+        // Alternate screen + mouse reporting (e.g. vim with `set mouse=a`).
+        terminal.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+
+        assert_eq!(
+            pane.wheel_routing(),
+            Some(crate::pane::WheelRouting::MouseReport)
+        );
+    }
+
+    #[test]
+    fn wheel_routing_uses_alternate_scroll_on_alt_screen_without_mouse_reporting() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(80, 24, 1000).unwrap();
+        // Alternate screen, alternate-scroll set, no mouse reporting (e.g. less).
+        terminal.write(b"\x1b[?1049h\x1b[?1007h");
+        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+
+        assert_eq!(
+            pane.wheel_routing(),
+            Some(crate::pane::WheelRouting::AlternateScroll)
+        );
+    }
+
+    #[test]
     fn ghostty_mouse_sgr_pixels_downgrades_to_cell_coordinates() {
         let (tx, _rx) = mpsc::channel(4);
         let mut terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
@@ -3017,6 +3067,41 @@ mod tests {
                 "bottom detection should remain independent from the scrolled viewport after resize"
             );
         }
+    }
+
+    #[test]
+    fn writing_output_while_scrolled_up_preserves_scroll_position() {
+        let (tx, _rx) = mpsc::channel(64);
+        let mut terminal = crate::ghostty::Terminal::new(12, 4, 10_000).unwrap();
+        write_numbered_lines(&mut terminal, 60);
+        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+
+        // Scroll up into scrollback, away from the bottom.
+        pane.scroll_up(20);
+        let before = pane.scroll_metrics().expect("metrics before output");
+        assert!(before.offset_from_bottom > 0, "precondition: scrolled up");
+        let visible_before = pane.visible_text();
+
+        // Stream more output while the user is reading scrollback.
+        {
+            let mut core = pane.core.lock().unwrap();
+            for i in 60..90 {
+                core.terminal.write(format!("{i:06}\r\n").as_bytes());
+            }
+        }
+
+        let after = pane.scroll_metrics().expect("metrics after output");
+
+        // The viewport is pinned to the same scrollback row: the offset grows
+        // by the number of new lines and the visible text is unchanged. New
+        // output never snaps the host scrollback to the bottom on its own — so
+        // any scroll-to-bottom the user sees must come from elsewhere.
+        assert_eq!(after.offset_from_bottom, before.offset_from_bottom + 30);
+        assert_eq!(
+            after.max_offset_from_bottom,
+            before.max_offset_from_bottom + 30
+        );
+        assert_eq!(pane.visible_text(), visible_before);
     }
 
     #[test]
