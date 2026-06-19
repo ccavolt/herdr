@@ -179,7 +179,53 @@ const HOST_COLOR_QUERY_REPLIES: u8 = 2;
 
 impl RawInputByteFramer {
     pub(crate) fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        let held_len = self.buffer.len();
         self.buffer.extend_from_slice(data);
+
+        // If we were holding an incomplete SGR mouse report (kept so a wheel or
+        // button report that fragmented mid-stream — the scroll-leak bug —
+        // reassembles instead of its tail leaking into the focused pane as typed
+        // text), decide what to do now that more bytes arrived. We probe just the
+        // FIRST new byte, not the whole combined buffer, because the SGR final
+        // search scans forward for any `M`/`m` and would otherwise treat a stale
+        // `ESC[<64` plus a later read `a\x1b[<64;55;9M` as one bogus sequence,
+        // swallowing both the typed `a` and the genuine report. Each match arm is
+        // annotated inline.
+        //
+        // This hold is deliberately scoped to SGR mouse reports (`ESC[<`), the
+        // host report that streams in bursts and so fragments this way. General
+        // CSI (keys, function keys) is left to the normal flush path, and
+        // bracketed paste keeps its own dedicated hold below.
+        if !data.is_empty()
+            && held_len > 0
+            && starts_with_incomplete_sgr_mouse(&self.buffer[..held_len])
+        {
+            // The gate already proved `buffer[..held_len]` is all parameter
+            // bytes, so the report stays in progress iff the one new byte is too;
+            // no need to re-scan the prefix.
+            let first_byte_continues = if (0x20..=0x3f).contains(&self.buffer[held_len]) {
+                true
+            } else {
+                match extract_one_event(&self.buffer[..held_len + 1]) {
+                    // A genuine report whose final byte just arrived.
+                    Some((event, _)) if !matches!(event, RawInputEvent::Unsupported) => true,
+                    // A structurally complete SGR report we cannot decode is a
+                    // real (value-rejected) report; consume its terminator. An
+                    // under-structured prefix means the `M`/`m` is typed input.
+                    Some(_) => !held_is_incomplete_sgr_mouse(&self.buffer[..held_len]),
+                    // Not an SGR continuation (a typed key) -> stale orphan.
+                    None => false,
+                }
+            };
+            if !first_byte_continues {
+                tracing::debug!(
+                    held = ?&self.buffer[..held_len],
+                    incoming = ?data,
+                    "dropping stale incomplete SGR mouse prefix; new bytes cannot continue it"
+                );
+                self.buffer.drain(..held_len);
+            }
+        }
         self.drain_available_chunks()
     }
 
@@ -298,6 +344,36 @@ impl RawInputByteFramer {
             return chunks;
         }
 
+        // An incomplete SGR mouse report (`ESC[<` followed only by parameter
+        // bytes, with no `M`/`m` terminator yet) is a wheel/button report that
+        // fragmented mid-stream — the bursts a host emits while scrolling. Hold
+        // it until the terminator arrives so the report parses as one event.
+        // Dropping the prefix here instead lets the late tail (e.g. `65;3;9M`)
+        // arrive with no `ESC` and fall through as literally-typed characters,
+        // which is how mouse-report fragments leak into the focused input. The
+        // held prefix can't grow without bound (`MAX_HELD_SGR_MOUSE_BYTES`), and `push`
+        // drops it as soon as the next byte can no longer continue the report.
+        // Only SGR mouse is held: general CSI (keys) does not stream in bursts
+        // and is left to the normal drop path below; bracketed paste is held by
+        // its own branch above.
+        if starts_with_incomplete_sgr_mouse(&self.buffer) {
+            if self.buffer.len() <= MAX_HELD_SGR_MOUSE_BYTES {
+                tracing::trace!(bytes = ?self.buffer, "waiting for SGR mouse terminator");
+                return chunks;
+            }
+            // The cap (a malformed/oversized introducer backstop) fired: log it
+            // distinctly from ordinary truncation so a backstop breach is
+            // visible rather than blending into the generic drop below.
+            tracing::debug!(
+                len = self.buffer.len(),
+                cap = MAX_HELD_SGR_MOUSE_BYTES,
+                bytes = ?self.buffer,
+                "dropping over-cap incomplete SGR mouse prefix after timeout"
+            );
+            self.buffer.clear();
+            return chunks;
+        }
+
         tracing::debug!(bytes = ?self.buffer, "dropping incomplete raw input buffer after timeout");
         self.buffer.clear();
         chunks
@@ -339,6 +415,53 @@ impl RawInputByteFramer {
 }
 
 const MAX_DISCARDED_CONTROL_TAIL_BYTES: usize = 128;
+
+/// Upper bound on how many bytes of an incomplete SGR mouse report are held
+/// across an input timeout while waiting for its `M`/`m` terminator. A real
+/// report (even with large coordinates) is far shorter than this; the cap bounds
+/// memory if a malformed introducer keeps growing. (A stale held prefix that
+/// never completes is dropped by `push` as soon as the next bytes can no longer
+/// continue it, so this is a backstop, not the primary guard against wedging.)
+const MAX_HELD_SGR_MOUSE_BYTES: usize = 64;
+
+/// Whether `buffer` is the start of an SGR mouse report (`ESC[<`) whose `M`/`m`
+/// terminator has not arrived yet: `ESC[<` followed only by parameter bytes
+/// (`0x20..=0x3F`, which covers digits and `;`). The terminator `M`/`m`
+/// (`0x4D`/`0x6D`) is outside that range, so its arrival makes this false (the
+/// report is complete). Only SGR mouse reports are held across the idle flush —
+/// they are the host report that streams in bursts and fragments — so this is
+/// the gate for both the `flush_timeout` hold and the `push` reassembly logic.
+fn starts_with_incomplete_sgr_mouse(buffer: &[u8]) -> bool {
+    let Some(rest) = buffer.strip_prefix(b"\x1b[<") else {
+        return false;
+    };
+    rest.iter().all(|byte| (0x20..=0x3f).contains(byte))
+}
+
+/// Whether `buffer` is an SGR mouse report introducer (`ESC[<`) that has not yet
+/// accumulated its full `cb;col;row` parameter structure. A genuine report
+/// carries three decimal parameters — button code, column and row — before its
+/// `M`/`m` final, so the prefix is only a valid terminator position once all
+/// three are present and numeric. Until then an arriving `M`/`m` is typed input,
+/// not a report terminator. Every one of `cb`, `col`, `row` must be a non-empty
+/// run of digits: `ESC[<64`, `ESC[<;5;7` (missing cb), `ESC[<64;;7` (missing
+/// column) and `ESC[<64;5;` (missing row) are all incomplete, while a fully
+/// formed `ESC[<999;5;7` (complete structure, even if the values are rejected)
+/// is not. Field bytes are confined to the CSI parameter range, so a non-digit
+/// byte such as `:` or `<` likewise marks the value as not a real coordinate.
+fn held_is_incomplete_sgr_mouse(buffer: &[u8]) -> bool {
+    fn is_decimal(field: &[u8]) -> bool {
+        !field.is_empty() && field.iter().all(u8::is_ascii_digit)
+    }
+    let Some(params) = buffer.strip_prefix(b"\x1b[<") else {
+        return false;
+    };
+    let mut fields = params.split(|&byte| byte == b';');
+    let structurally_complete = [fields.next(), fields.next(), fields.next()]
+        .into_iter()
+        .all(|field| field.is_some_and(is_decimal));
+    !structurally_complete
+}
 
 fn plausible_control_string_tail(family: ControlStringFamily, buffer: &[u8]) -> bool {
     match family {
@@ -1447,6 +1570,363 @@ mod tests {
             panic!("expected paste");
         };
         assert_eq!(text, "hello\nworld");
+    }
+
+    #[test]
+    fn fragmented_sgr_mouse_report_is_held_and_parsed_not_leaked() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut buffer = Vec::new();
+
+        // The host terminal splits an SGR wheel report right after the `ESC[<`
+        // introducer — the fragmentation that leaks while scrolling.
+        drain_chunk(&mut buffer, &tx, b"\x1b[<");
+        assert!(collect_events(&mut rx).is_empty());
+
+        // Input goes quiet: the timeout flush must hold the prefix, not drop it
+        // and let the tail leak.
+        flush_incomplete_buffer(&mut buffer, &tx);
+        assert_eq!(buffer, b"\x1b[<");
+        assert!(collect_events(&mut rx).is_empty());
+
+        // The tail arrives and completes the report; it parses as one mouse
+        // event instead of `65;124;30M` reaching the focused input as text.
+        drain_chunk(&mut buffer, &tx, b"65;124;30M");
+        assert!(buffer.is_empty());
+        let events = collect_events(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], RawInputEvent::Mouse(_)));
+    }
+
+    #[test]
+    fn real_windows_wheel_fragmentation_after_button_code_is_held_not_leaked() {
+        // Exact split observed from a Windows client (see scroll-leak notes): a
+        // stdin read ends mid-report right after the `ESC[<64` wheel button
+        // code, the input-poll timeout fires, then the tail `;55;9M` arrives in
+        // the next read. The partial must be held across the timeout so the
+        // report reassembles into one wheel event instead of `;55;9M` leaking
+        // into the focused input as typed text.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<64").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+        let events = framer.push(b";55;9M");
+        assert_eq!(events.len(), 1);
+        let RawInputEvent::Mouse(mouse) = &events[0] else {
+            panic!("expected mouse, got {:?}", events[0]);
+        };
+        // Reassembled faithfully, not just "some mouse event": `<64;55;9M` is a
+        // wheel-up at 1-based column 55, row 9, decoded to 0-based (54, 8).
+        assert_eq!(mouse.kind, MouseEventKind::ScrollUp);
+        assert_eq!(mouse.column, 54);
+        assert_eq!(mouse.row, 8);
+    }
+
+    #[test]
+    fn general_csi_is_not_held_across_timeout() {
+        // The hold is scoped to SGR mouse (`ESC[<`). A general CSI prefix
+        // (`ESC[24;80`, an `ESC[1` fragment, etc.) is NOT held across an idle
+        // flush — it is dropped like any other incomplete input, exactly as
+        // before this change — so the framer never consumes/withholds a following
+        // typed key on its behalf.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[24;80").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+        // The general-CSI prefix was dropped at the timeout; a following `R` is
+        // its own input, not merged with the dropped prefix.
+        let events = framer.push(b"R");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected the R as its own key, got {events:?}"
+        );
+        assert!(matches!(events[0], RawInputEvent::Key(_)));
+    }
+
+    #[test]
+    fn stale_sgr_prefix_then_typed_key_and_real_report_in_one_read_are_recovered() {
+        // A held orphan SGR prefix (`ESC[<64`) followed by a read containing a
+        // typed key AND a genuine mouse report (`a` + `ESC[<64;55;9M`) must not
+        // be merged into one bogus sequence. The SGR final search scans forward
+        // for any `M`/`m`, so checking the whole combined buffer would consume
+        // through the later report's `M` and lose both the `a` and the report.
+        // Probing only the first new byte (`a`, not an SGR continuation) drops
+        // just the orphan prefix, so both are recovered.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<64").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        let events = framer.push(b"a\x1b[<64;55;9M");
+        assert_eq!(events.len(), 2, "expected Key('a') + mouse, got {events:?}");
+        let RawInputEvent::Key(key) = &events[0] else {
+            panic!("expected key, got {:?}", events[0]);
+        };
+        assert_eq!(key.code, KeyCode::Char('a'));
+        assert!(
+            matches!(events[1], RawInputEvent::Mouse(_)),
+            "expected mouse report, got {:?}",
+            events[1]
+        );
+    }
+
+    #[test]
+    fn stale_sgr_prefix_does_not_swallow_typed_lowercase_m() {
+        // `m`/`M` are the SGR finals, so a typed `m` after an orphan SGR prefix
+        // completes a malformed `ESC[<64m` (no `;col;row`) into an unsupported
+        // sequence. Because the held prefix is a structurally incomplete SGR
+        // mouse introducer, the `m` cannot be a genuine report terminator and is
+        // delivered as a key rather than swallowed with the bogus sequence.
+        for typed in [b'm', b'M'] {
+            let mut framer = RawInputFramer::default();
+            assert!(framer.push(b"\x1b[<64").is_empty());
+            assert!(framer.flush_timeout().is_empty());
+
+            let events = framer.push(&[typed]);
+            assert_eq!(
+                events.len(),
+                1,
+                "expected one key for {typed:?}, got {events:?}"
+            );
+            let RawInputEvent::Key(key) = &events[0] else {
+                panic!("expected key for {typed:?}, got {:?}", events[0]);
+            };
+            assert_eq!(key.code, KeyCode::Char(typed as char));
+        }
+    }
+
+    #[test]
+    fn stale_sgr_prefix_missing_row_does_not_swallow_typed_m() {
+        // Same recovery when one coordinate is present but the row is not: the
+        // SGR prefix still lacks its full `cb;col;row` structure (one `;`), so a
+        // typed `m` is delivered rather than completing a malformed report.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<64;55").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        let events = framer.push(b"m");
+        assert_eq!(events.len(), 1, "expected one key, got {events:?}");
+        let RawInputEvent::Key(key) = &events[0] else {
+            panic!("expected key, got {:?}", events[0]);
+        };
+        assert_eq!(key.code, KeyCode::Char('m'));
+    }
+
+    #[test]
+    fn stale_sgr_prefix_missing_any_field_does_not_swallow_typed_m() {
+        // Every one of `cb;col;row` must be a present, non-empty number for an
+        // `M`/`m` to be a genuine terminator. A prefix missing the button code
+        // (`ESC[<;5;7`), the column (`ESC[<64;;7`), or the row (`ESC[<64;5;`,
+        // `ESC[<;;`) — empty in any position, not merely separator-counted — is
+        // still incomplete, so a typed `m` is delivered rather than consumed with
+        // the malformed sequence.
+        for held in [
+            &b"\x1b[<;5;7"[..],  // missing cb
+            &b"\x1b[<64;;7"[..], // missing column
+            &b"\x1b[<64;5;"[..], // missing row (trailing separator)
+            &b"\x1b[<;;"[..],    // all empty
+        ] {
+            let mut framer = RawInputFramer::default();
+            assert!(framer.push(held).is_empty());
+            assert!(framer.flush_timeout().is_empty());
+
+            let events = framer.push(b"m");
+            assert_eq!(
+                events.len(),
+                1,
+                "expected one key for held {held:?}, got {events:?}"
+            );
+            let RawInputEvent::Key(key) = &events[0] else {
+                panic!("expected key for held {held:?}, got {:?}", events[0]);
+            };
+            assert_eq!(key.code, KeyCode::Char('m'));
+        }
+    }
+
+    #[test]
+    fn fully_structured_unsupported_sgr_split_before_terminator_does_not_leak() {
+        // Boundary of the structural check: a fully-structured SGR with a bad
+        // button code (`ESC[<999;5;7`, two semicolons) completes into an
+        // unsupported sequence on its `m`. Because the held prefix already has
+        // its full `cb;col;row` structure, `held_is_incomplete_sgr_mouse` is
+        // false, so the terminator is consumed with the (unsupported) sequence
+        // rather than dropped-around and leaked as a key. Guards the structural
+        // completeness check against drifting into a leak.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<999;5;7").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        let events = framer.push(b"m");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RawInputEvent::Key(_))),
+            "a structured unsupported SGR terminator must not leak as a key, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn genuine_sgr_release_split_before_terminator_still_reassembles() {
+        // The `m`/`M` recovery must not break a genuine release report whose
+        // final byte is the first new byte: a fully-structured `ESC[<0;5;7` then
+        // `m` completes into one Mouse (release) event, not a key.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<0;5;7").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        let events = framer.push(b"m");
+        assert_eq!(events.len(), 1, "expected one mouse event, got {events:?}");
+        assert!(
+            matches!(events[0], RawInputEvent::Mouse(_)),
+            "expected mouse release, got {:?}",
+            events[0]
+        );
+    }
+
+    #[test]
+    fn sgr_report_with_extra_trailing_param_is_a_mouse_not_a_swallowed_key() {
+        // A held SGR prefix with a full `cb;col;row` plus an extra trailing
+        // parameter (`ESC[<64;5;7;9`) is parsed leniently — the extra field is
+        // ignored and `m` completes one Mouse event. This is intentional
+        // best-effort parsing, not a typed-key swallow: the `m` terminates a real
+        // (if over-long) report rather than being merged with stray input. Pins
+        // that distinction so the structural check is not mistaken for missing
+        // coverage of trailing params.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<64;5;7;9").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        let events = framer.push(b"m");
+        assert_eq!(events.len(), 1, "expected one mouse event, got {events:?}");
+        assert!(
+            matches!(events[0], RawInputEvent::Mouse(_)),
+            "expected mouse event, got {:?}",
+            events[0]
+        );
+    }
+
+    #[test]
+    fn stale_held_sgr_mouse_prefix_does_not_swallow_next_printable_key() {
+        // Regression: a held SGR mouse prefix (`ESC[<64`) whose tail never
+        // arrives must not eat the next typed key. The SGR form completes only
+        // on `M`/`m`, so `ESC[<64a` never parses as Unsupported — it stays
+        // incomplete, and `a` falls outside the parameter range, so the prefix
+        // can never complete. Without dropping that poisoned prefix the `a`
+        // would be held and lost at the next timeout.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<64").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        let events = framer.push(b"a");
+        assert_eq!(events.len(), 1);
+        let RawInputEvent::Key(key) = &events[0] else {
+            panic!("expected key, got {:?}", events[0]);
+        };
+        assert_eq!(key.code, KeyCode::Char('a'));
+    }
+
+    #[test]
+    fn stale_held_sgr_mouse_prefix_does_not_swallow_next_enter() {
+        // As above, but the following byte is a control key (Enter, 0x0d): it
+        // likewise cannot continue the SGR sequence, so the stale prefix is
+        // dropped and Enter is delivered rather than swallowed.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<64").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        let events = framer.push(b"\r");
+        assert_eq!(events.len(), 1);
+        let RawInputEvent::Key(key) = &events[0] else {
+            panic!("expected key, got {:?}", events[0]);
+        };
+        assert_eq!(key.code, KeyCode::Enter);
+    }
+
+    #[test]
+    fn held_sgr_mouse_reassembles_across_three_fragments() {
+        // The stale-prefix check must not break genuine multi-burst reassembly:
+        // a fragment of only parameter bytes keeps the CSI a valid in-progress
+        // sequence (not stale), so it is held and the report still completes
+        // into one Mouse event with the right coordinates.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<64").is_empty());
+        assert!(framer.push(b";55").is_empty());
+
+        let events = framer.push(b";9M");
+        assert_eq!(events.len(), 1);
+        let RawInputEvent::Mouse(mouse) = &events[0] else {
+            panic!("expected mouse, got {:?}", events[0]);
+        };
+        assert_eq!(mouse.kind, MouseEventKind::ScrollUp);
+        assert_eq!(mouse.column, 54);
+        assert_eq!(mouse.row, 8);
+    }
+
+    #[test]
+    fn held_sgr_mouse_reassembles_when_button_code_split_mid_number() {
+        // A host can split a report mid-number, not only at field boundaries:
+        // `ESC[<6` then `4;55;9M` is button code 64 split across the read
+        // boundary. The held prefix must keep waiting (the trailing `4` is a
+        // valid parameter continuation), so it reassembles into one wheel event.
+        // This is why the stale-prefix check stays structural rather than
+        // grammar-aware: a typed digit here is indistinguishable from this.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<6").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        let events = framer.push(b"4;55;9M");
+        assert_eq!(events.len(), 1);
+        let RawInputEvent::Mouse(mouse) = &events[0] else {
+            panic!("expected mouse, got {:?}", events[0]);
+        };
+        assert_eq!(mouse.kind, MouseEventKind::ScrollUp);
+        assert_eq!(mouse.column, 54);
+        assert_eq!(mouse.row, 8);
+    }
+
+    #[test]
+    fn orphaned_sgr_prefix_then_typed_parameter_byte_is_held_not_delivered() {
+        // Characterization of the intrinsic ambiguity: a lone parameter-range
+        // byte (here a digit) typed after an orphaned SGR prefix is kept (held
+        // as a possible mid-number fragment continuation) rather than delivered,
+        // because it is indistinguishable from a real fragment at this layer
+        // (see `held_sgr_mouse_reassembles_when_button_code_split_mid_number`).
+        // Pins current behavior so any change to it is deliberate.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[<64").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+
+        // The digit is absorbed into the held prefix, not emitted as a key.
+        assert!(framer.push(b"1").is_empty());
+    }
+
+    #[test]
+    fn oversized_incomplete_sgr_mouse_is_eventually_dropped_not_held_forever() {
+        // A truncated SGR mouse introducer padded past the hold cap must not
+        // wedge the buffer; it is dropped after the timeout like other
+        // unparseable input.
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"\x1b[<");
+        buffer.extend(std::iter::repeat_n(b'1', MAX_HELD_SGR_MOUSE_BYTES));
+
+        assert_eq!(flush_incomplete_input_bytes(&mut buffer), None);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn incomplete_sgr_mouse_at_hold_cap_boundary_is_still_held() {
+        // The cap is inclusive (`len <= MAX_HELD_SGR_MOUSE_BYTES`): a held incomplete
+        // SGR mouse prefix of exactly the cap length must still be held, not
+        // dropped. Pins the boundary so an off-by-one can't start dropping real
+        // large reports.
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"\x1b[<");
+        buffer.extend(std::iter::repeat_n(b'1', MAX_HELD_SGR_MOUSE_BYTES - 3));
+        assert_eq!(buffer.len(), MAX_HELD_SGR_MOUSE_BYTES);
+
+        assert_eq!(flush_incomplete_input_bytes(&mut buffer), None);
+        assert_eq!(
+            buffer.len(),
+            MAX_HELD_SGR_MOUSE_BYTES,
+            "a buffer exactly at the cap is held, not dropped"
+        );
     }
 
     #[test]
